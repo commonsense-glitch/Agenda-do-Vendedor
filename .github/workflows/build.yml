@@ -10,7 +10,149 @@ jobs:
       - uses: subosito/flutter-action@v2
         with: {channel: stable}
       - run: flutter create --platforms=android --org br.app --project-name retorno .
-      - run: sed -i 's/<application/<application android:allowBackup="false"/' android/app/src/main/AndroidManifest.xml
+      - name: Ajustar Android
+        run: |
+          python3 - <<'EOF'
+          def troca(arq, a, b):
+              s = open(arq).read()
+              assert a in s, a
+              open(arq, 'w').write(s.replace(a, b, 1))
+
+          m = 'android/app/src/main/AndroidManifest.xml'
+          troca(m, 'android:label="retorno"', 'android:label="Agenda do Vendedor" android:allowBackup="false"')
+          troca(m, '<application', '<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>\n<uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>\n<application')
+          troca(m, '</application>', '''<receiver android:name=".Aviso" android:exported="false">
+            <intent-filter>
+              <action android:name="android.intent.action.BOOT_COMPLETED"/>
+              <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+            </intent-filter>
+          </receiver>
+          </application>''')
+
+          with open('android/app/build.gradle.kts', 'a') as f:
+              f.write('''
+          android {
+              signingConfigs {
+                  getByName("debug") {
+                      storeFile = file("fixa.p12")
+                      storePassword = "android"
+                      keyAlias = "androiddebugkey"
+                      keyPassword = "android"
+                  }
+              }
+          }
+          ''')
+
+          open('android/app/src/main/kotlin/br/app/retorno/MainActivity.kt', 'w').write('''package br.app.retorno
+
+          import android.app.*
+          import android.content.*
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.os.Build
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+          import org.json.JSONArray
+
+          object Agenda {
+              private fun intencao(c: Context, fone: String, nome: String): PendingIntent {
+                  val i = Intent(c, Aviso::class.java).setData(Uri.parse("agenda:" + fone)).putExtra("nome", nome)
+                  return PendingIntent.getBroadcast(c, 0, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+              }
+
+              fun sincronizar(c: Context, json: String) {
+                  val guardado = c.getSharedPreferences("avisos", Context.MODE_PRIVATE)
+                  val antes = JSONArray(guardado.getString("lista", "[]")!!)
+                  val lista = JSONArray(json)
+                  val atuais = (0 until lista.length()).map { lista.getJSONObject(it).getString("fone") }.toSet()
+                  val alarmes = c.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                  val avisos = c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  for (n in 0 until antes.length()) {
+                      val fone = antes.getJSONObject(n).getString("fone")
+                      if (fone !in atuais) {
+                          alarmes.cancel(intencao(c, fone, ""))
+                          avisos.cancel(fone, 1)
+                      }
+                  }
+                  for (n in 0 until lista.length()) {
+                      val o = lista.getJSONObject(n)
+                      val quando = o.getLong("quando")
+                      if (quando > System.currentTimeMillis()) {
+                          alarmes.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, quando, intencao(c, o.getString("fone"), o.getString("nome")))
+                      }
+                  }
+                  guardado.edit().putString("lista", json).apply()
+              }
+          }
+
+          class Aviso : BroadcastReceiver() {
+              override fun onReceive(c: Context, i: Intent) {
+                  val fone = i.data?.schemeSpecificPart
+                  if (fone == null) {
+                      val salvo = c.getSharedPreferences("avisos", Context.MODE_PRIVATE).getString("lista", "[]")
+                      Agenda.sincronizar(c, salvo!!)
+                      return
+                  }
+                  val avisos = c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  val b = if (Build.VERSION.SDK_INT >= 26) {
+                      avisos.createNotificationChannel(NotificationChannel("retornos", "Retornos", NotificationManager.IMPORTANCE_HIGH))
+                      Notification.Builder(c, "retornos")
+                  } else {
+                      @Suppress("DEPRECATION")
+                      Notification.Builder(c)
+                  }
+                  val abrir = PendingIntent.getActivity(c, 0, Intent(c, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+                  b.setSmallIcon(android.R.drawable.ic_popup_reminder)
+                      .setContentTitle("Hora do retorno")
+                      .setContentText("Retornar para " + i.getStringExtra("nome"))
+                      .setContentIntent(abrir)
+                      .setAutoCancel(true)
+                  avisos.notify(fone, 1, b.build())
+              }
+          }
+
+          class MainActivity : FlutterActivity() {
+              private var pendente: MethodChannel.Result? = null
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "agenda/avisos").setMethodCallHandler { call, result ->
+                      when (call.method) {
+                          "sincronizar" -> {
+                              Agenda.sincronizar(applicationContext, call.arguments as String)
+                              result.success(null)
+                          }
+                          "permitir" -> {
+                              if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                                  pendente = result
+                                  requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 7)
+                              } else {
+                                  val avisos = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                                  result.success(Build.VERSION.SDK_INT < 24 || avisos.areNotificationsEnabled())
+                              }
+                          }
+                          else -> result.notImplemented()
+                      }
+                  }
+              }
+
+              override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+                  if (requestCode == 7) {
+                      pendente?.success(grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+                      pendente = null
+                  }
+              }
+          }
+          ''')
+          EOF
+      - name: Assinatura fixa
+        env:
+          KEYSTORE: ${{ secrets.KEYSTORE }}
+        run: |
+          test -n "$KEYSTORE" || { echo "Falta o segredo KEYSTORE"; exit 1; }
+          echo "$KEYSTORE" | tr -d ' \r\n' | base64 -d > android/app/fixa.p12
       - run: flutter pub get
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4

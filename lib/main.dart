@@ -1,10 +1,12 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-const versao = '1.0';
+const versao = '2.0';
+const canal = MethodChannel('agenda/avisos');
 const politica = 'Política de privacidade e termos de uso (versão $versao)\n\n'
     'Este app guarda, somente neste aparelho, o seu nome, loja e localização, e o nome, telefone, data de retorno e observação dos clientes.\n\n'
     'Você deve pedir autorização ao cliente, usar o contato só para o retorno e apagar quando ele pedir, conforme a LGPD (Lei 13.709/2018).\n\n'
@@ -12,7 +14,7 @@ const politica = 'Política de privacidade e termos de uso (versão $versao)\n\n
     'Desinstalar o app apaga os dados.';
 
 void main() => runApp(MaterialApp(
-      title: 'Retorno de clientes',
+      title: 'Agenda do Vendedor',
       theme: ThemeData(colorSchemeSeed: const Color(0xFF0B6B4F)),
       localizationsDelegates: GlobalMaterialLocalizations.delegates,
       supportedLocales: const [Locale('pt', 'BR')],
@@ -56,12 +58,50 @@ class _AppState extends State<App> {
           p = x;
           final s = x.getString('dados');
           if (s != null) d = jsonDecode(s);
+          avisos();
         }));
   }
 
   void salvar() {
     p!.setString('dados', jsonEncode(d));
     setState(() {});
+    avisos();
+  }
+
+  DateTime quandoAvisar(Map c) => DateTime.parse('${c['data']} ${c['hora'] ?? '09:00'}');
+
+  Future<void> avisos() async {
+    try {
+      await canal.invokeMethod('sincronizar', jsonEncode([
+        for (final c in d['c']) {'fone': c['fone'], 'nome': c['nome'], 'quando': quandoAvisar(c).millisecondsSinceEpoch}
+      ]));
+    } catch (_) {}
+  }
+
+  Future<void> permitir() async {
+    var ok = true;
+    try {
+      ok = await canal.invokeMethod<bool>('permitir') ?? true;
+    } catch (_) {}
+    if (!ok && mounted) await alerta('Notificações desativadas', 'Ative em Configurações do celular > Apps > Agenda do Vendedor > Notificações.');
+  }
+
+  Future<DateTime?> escolher(BuildContext x, DateTime atual) async {
+    final agora = DateTime.now();
+    final dia = await showDatePicker(context: x, initialDate: atual, firstDate: atual.isBefore(agora) ? atual : agora, lastDate: agora.add(const Duration(days: 730)));
+    if (dia == null || !x.mounted) return null;
+    final h = await showTimePicker(context: x, initialTime: TimeOfDay.fromDateTime(atual));
+    if (h == null) return null;
+    return DateTime(dia.year, dia.month, dia.day, h.hour, h.minute);
+  }
+
+  String hm(DateTime x) => x.toIso8601String().substring(11, 16);
+
+  void marcar(Map c, DateTime q) {
+    c['data'] = iso(q);
+    c['hora'] = hm(q);
+    c['mexido'] = iso(DateTime.now());
+    salvar();
   }
 
   Future<void> abrir(String url) async {
@@ -77,7 +117,7 @@ class _AppState extends State<App> {
 
   Future<void> alerta(String t, String m) => showDialog(
       context: context,
-      builder: (x) => AlertDialog(title: Text(t), content: Text(m), actions: [TextButton(onPressed: () => Navigator.pop(x), child: const Text('Corrigir'))]));
+      builder: (x) => AlertDialog(title: Text(t), content: Text(m), actions: [TextButton(onPressed: () => Navigator.pop(x), child: const Text('OK'))]));
 
   Widget campo(TextEditingController c, String r, [TextInputType? k]) =>
       TextField(controller: c, keyboardType: k, decoration: InputDecoration(labelText: r));
@@ -103,15 +143,16 @@ class _AppState extends State<App> {
             ));
   }
 
-  Future<void> novo() async {
-    final n = TextEditingController(), f = TextEditingController(), o = TextEditingController();
-    var data = DateTime.now().add(const Duration(days: 3));
-    var ok = false;
+  Future<void> formulario([Map? atual]) async {
+    final n = TextEditingController(text: atual?['nome']), f = TextEditingController(text: atual?['fone']), o = TextEditingController(text: atual?['obs']);
+    final em3 = DateTime.now().add(const Duration(days: 3));
+    var data = atual == null ? DateTime(em3.year, em3.month, em3.day, 9) : quandoAvisar(atual);
+    var ok = atual != null;
     final c = await showDialog<Map>(
         context: context,
         builder: (x) => StatefulBuilder(
             builder: (x, set) => AlertDialog(
-                  title: const Text('Novo cliente'),
+                  title: Text(atual == null ? 'Novo cliente' : 'Editar cliente'),
                   content: SingleChildScrollView(
                       child: Column(children: [
                     const Text('⚠️ Não peça nem anote CPF ou dados sensíveis.'),
@@ -120,10 +161,10 @@ class _AppState extends State<App> {
                     campo(o, 'Observação (opcional)'),
                     TextButton(
                         onPressed: () async {
-                          final e = await showDatePicker(context: x, initialDate: data, firstDate: DateTime.now(), lastDate: DateTime.now().add(const Duration(days: 730)));
+                          final e = await escolher(x, data);
                           if (e != null) set(() => data = e);
                         },
-                        child: Text('Retorno: ${br(iso(data))}')),
+                        child: Text('Retorno: ${br(iso(data))} às ${hm(data)}')),
                     CheckboxListTile(value: ok, onChanged: (v) => set(() => ok = v!), title: const Text('Cliente autorizou o contato')),
                   ])),
                   actions: [
@@ -140,18 +181,24 @@ class _AppState extends State<App> {
                             alerta('Confira o cadastro', 'Preencha o nome, o WhatsApp com DDD e marque a autorização.');
                             return;
                           }
-                          if ((d['c'] as List).any((k) => k['fone'] == t)) {
+                          if ((d['c'] as List).any((k) => k != atual && k['fone'] == t)) {
                             alerta('Número repetido', 'Este cliente já está na lista.');
                             return;
                           }
-                          Navigator.pop(x, {'nome': n.text.trim(), 'fone': t, 'obs': o.text.trim(), 'data': iso(data)});
+                          Navigator.pop(x, {'nome': n.text.trim(), 'fone': t, 'obs': o.text.trim(), 'data': iso(data), 'hora': hm(data), 'mexido': iso(DateTime.now())});
                         },
-                        child: const Text('Salvar e saudar')),
+                        child: Text(atual == null ? 'Salvar e saudar' : 'Salvar')),
                   ],
                 )));
     if (c == null) return;
+    if (atual != null) {
+      c.forEach((k, v) => atual[k] = v);
+      salvar();
+      return;
+    }
     (d['c'] as List).add(c);
     salvar();
+    await permitir();
     zap(c, 'Olá, ${c['nome']}! $eu. Foi um prazer atender você. Salve meu número e me responda com um "ok".');
   }
 
@@ -172,11 +219,29 @@ class _AppState extends State<App> {
     }
   }
 
+  Future<void> comprou(Map c) async {
+    final sim = await showDialog<bool>(
+        context: context,
+        builder: (x) => AlertDialog(
+              title: Text('${c['nome']} comprou?'),
+              content: const Text('Soma 1 no placar e apaga todos os dados deste cliente.'),
+              actions: [
+                TextButton(onPressed: () => Navigator.pop(x, false), child: const Text('Cancelar')),
+                FilledButton(onPressed: () => Navigator.pop(x, true), child: const Text('Comprou')),
+              ],
+            ));
+    if (sim == true) {
+      d['vendas'] = (d['vendas'] ?? 0) + 1;
+      (d['c'] as List).remove(c);
+      salvar();
+    }
+  }
+
   Widget cartao(Map c) {
     final hoje = iso(DateTime.now());
     final dia = c['data'] as String;
     final quando = dia.compareTo(hoje) < 0 ? 'Atrasado' : dia == hoje ? 'Hoje' : 'Retorno';
-    final fim = iso(DateTime.parse(dia).add(const Duration(hours: 36)));
+    final parado = DateTime.now().difference(DateTime.parse(c['mexido'] ?? dia)).inDays > 180;
     return Card(
         child: Padding(
             padding: const EdgeInsets.all(8),
@@ -185,19 +250,32 @@ class _AppState extends State<App> {
                 Expanded(child: Text(c['nome'], style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold))),
                 IconButton(onPressed: () => apagar(c), icon: const Icon(Icons.close), tooltip: 'Apagar'),
               ]),
-              Text('$quando: ${br(dia)}'),
+              Text('$quando: ${br(dia)} às ${c['hora'] ?? '09:00'}'),
+              if (parado) const Text('⚠️ Parado há mais de 6 meses. Ainda precisa guardar?'),
               if (c['obs'] != '') Text(c['obs']),
               Wrap(spacing: 8, children: [
-                FilledButton(onPressed: () => zap(c, 'Olá, ${c['nome']}! $eu. Posso te ajudar com o que conversamos?'), child: const Text('WhatsApp')),
+                FilledButton(onPressed: () {
+                  c['mexido'] = iso(DateTime.now());
+                  salvar();
+                  zap(c, 'Olá, ${c['nome']}! $eu. Posso te ajudar com o que conversamos?');
+                }, child: const Text('WhatsApp')),
                 TextButton(
-                    onPressed: () => abrir('https://calendar.google.com/calendar/render?action=TEMPLATE&text=${Uri.encodeComponent('Retornar: ${c['nome']}')}&dates=${dia.replaceAll('-', '')}/${fim.replaceAll('-', '')}'),
-                    child: const Text('Pôr na agenda')),
+                    onPressed: () async {
+                      final q = await escolher(context, quandoAvisar(c));
+                      if (q == null) return;
+                      marcar(c, q);
+                      await permitir();
+                    },
+                    child: const Text('Agendar')),
                 TextButton(
                     onPressed: () {
-                      c['data'] = iso(DateTime.now().add(const Duration(days: 3)));
-                      salvar();
+                      final q = DateTime.now().add(const Duration(days: 3));
+                      final h = quandoAvisar(c);
+                      marcar(c, DateTime(q.year, q.month, q.day, h.hour, h.minute));
                     },
                     child: const Text('Adiar 3 dias')),
+                TextButton(onPressed: () => formulario(c), child: const Text('Editar')),
+                TextButton(onPressed: () => comprou(c), child: const Text('Comprou')),
               ]),
             ])));
   }
@@ -232,10 +310,11 @@ class _AppState extends State<App> {
     final depois = lista.where((c) => (c['data'] as String).compareTo(hoje) > 0);
     return Scaffold(
       appBar: AppBar(title: const Text('Retornos de hoje'), actions: [IconButton(onPressed: vendedor, icon: const Icon(Icons.person), tooltip: 'Meu cadastro')]),
-      floatingActionButton: FloatingActionButton.extended(onPressed: novo, icon: const Icon(Icons.add), label: const Text('Cliente')),
+      floatingActionButton: FloatingActionButton.extended(onPressed: () => formulario(), icon: const Icon(Icons.add), label: const Text('Cliente')),
       bottomNavigationBar: SafeArea(child: rodape()),
       body: ListView(padding: const EdgeInsets.fromLTRB(12, 12, 12, 90), children: [
         TextField(onChanged: (v) => setState(() => busca = v), decoration: const InputDecoration(prefixIcon: Icon(Icons.search), labelText: 'Buscar nome ou telefone')),
+        Padding(padding: const EdgeInsets.all(12), child: Text('🏆 Vendas dos retornos: ${d['vendas'] ?? 0}')),
         if (agora.isEmpty) const Padding(padding: EdgeInsets.all(12), child: Text('Nenhum retorno para hoje.')),
         ...agora.map(cartao),
         if (depois.isNotEmpty) const Padding(padding: EdgeInsets.all(12), child: Text('Próximos')),

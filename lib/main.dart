@@ -7,18 +7,31 @@ import 'package:url_launcher/url_launcher.dart';
 
 const versao = '2.0';
 const canal = MethodChannel('agenda/avisos');
+final visual = ValueNotifier<(bool, double)>((false, 1.0));
+const verde = Color(0xFF0B6B4F);
 const politica = 'Política de privacidade e termos de uso (versão $versao)\n\n'
     'Este app guarda, somente neste aparelho, o seu nome, loja e localização, e o nome, telefone, data de retorno e observação dos clientes.\n\n'
     'Você deve pedir autorização ao cliente, usar o contato só para o retorno e apagar quando ele pedir, conforme a LGPD (Lei 13.709/2018).\n\n'
     'Não anote CPF nem dados sensíveis, como saúde, religião, origem racial ou opinião política.\n\n'
     'Desinstalar o app apaga os dados.';
 
-void main() => runApp(MaterialApp(
-      title: 'Agenda do Vendedor',
-      theme: ThemeData(colorSchemeSeed: const Color(0xFF0B6B4F)),
-      localizationsDelegates: GlobalMaterialLocalizations.delegates,
-      supportedLocales: const [Locale('pt', 'BR')],
-      home: const App(),
+void main() => runApp(ValueListenableBuilder<(bool, double)>(
+      valueListenable: visual,
+      builder: (_, v, __) => MaterialApp(
+        title: 'Agenda do Vendedor',
+        theme: ThemeData(colorSchemeSeed: verde),
+        darkTheme: ThemeData(colorSchemeSeed: verde, brightness: Brightness.dark),
+        themeMode: v.$1 ? ThemeMode.dark : ThemeMode.light,
+        builder: (x, child) {
+          final sistema = MediaQuery.textScalerOf(x).scale(14) / 14;
+          return MediaQuery(
+              data: MediaQuery.of(x).copyWith(textScaler: TextScaler.linear((sistema * v.$2).clamp(0.85, 1.3).toDouble())),
+              child: child!);
+        },
+        localizationsDelegates: GlobalMaterialLocalizations.delegates,
+        supportedLocales: const [Locale('pt', 'BR')],
+        home: const App(),
+      ),
     ));
 
 String iso(DateTime x) => x.toIso8601String().substring(0, 10);
@@ -58,6 +71,7 @@ class _AppState extends State<App> {
           p = x;
           final s = x.getString('dados');
           if (s != null) d = jsonDecode(s);
+          visual.value = (d['escuro'] == true, (d['fonte'] as num?)?.toDouble() ?? 1.0);
           avisos();
         }));
   }
@@ -122,6 +136,13 @@ class _AppState extends State<App> {
   Widget campo(TextEditingController c, String r, [TextInputType? k]) =>
       TextField(controller: c, keyboardType: k, decoration: InputDecoration(labelText: r));
 
+  void aparencia({bool? escuro, double? fonte}) {
+    d['escuro'] = escuro ?? visual.value.$1;
+    d['fonte'] = fonte ?? visual.value.$2;
+    visual.value = (d['escuro'] as bool, d['fonte'] as double);
+    salvar();
+  }
+
   Future<void> vendedor() async {
     final v = d['v'] ?? {};
     final n = TextEditingController(text: v['nome']), l = TextEditingController(text: v['loja']), o = TextEditingController(text: v['local']);
@@ -129,7 +150,25 @@ class _AppState extends State<App> {
         context: context,
         builder: (x) => AlertDialog(
               title: const Text('Cadastro do vendedor'),
-              content: SingleChildScrollView(child: Column(children: [campo(n, 'Seu nome'), campo(l, 'Loja'), campo(o, 'Localização')])),
+              content: SingleChildScrollView(
+                  child: Column(mainAxisSize: MainAxisSize.min, children: [
+                campo(n, 'Seu nome'),
+                campo(l, 'Loja'),
+                campo(o, 'Localização'),
+                StatefulBuilder(
+                    builder: (_, set) => Column(children: [
+                          SwitchListTile(
+                              contentPadding: EdgeInsets.zero,
+                              title: const Text('Modo escuro'),
+                              value: visual.value.$1,
+                              onChanged: (v) => set(() => aparencia(escuro: v))),
+                          const Text('Tamanho da fonte'),
+                          Wrap(spacing: 8, children: [
+                            for (final t in const [('Padrão', 1.0), ('Média', 1.15), ('Grande', 1.3)])
+                              ChoiceChip(label: Text(t.$1), selected: visual.value.$2 == t.$2, onSelected: (_) => set(() => aparencia(fonte: t.$2))),
+                          ]),
+                        ])),
+              ])),
               actions: [
                 FilledButton(
                     onPressed: () {
